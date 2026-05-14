@@ -1,4 +1,4 @@
-#include QMK_KEYBOARD_H
+﻿#include QMK_KEYBOARD_H
 #include "via.h"
 #include <math.h>
 
@@ -89,7 +89,36 @@ void housekeeping_task_user(void) {
 #define CAPS_LED_INDEX     54
 #define NUM_LOCK_LED_INDEX 32
 
+static bool is_signal_mode(uint8_t mode) {
+    return mode == RGB_MATRIX_CUSTOM_SIGNALRGB
+        || mode == RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_HALO
+        || mode == RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_RIPPLE;
+}
+
+static void apply_lock_indicator_overlay_rgb(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *b) {
+    led_t state = host_keyboard_led_state();
+
+    if (state.caps_lock && led == CAPS_LED_INDEX) {
+        *r = 50;
+        *g = 255;
+        *b = 50;
+    }
+
+    if (!state.num_lock && led == NUM_LOCK_LED_INDEX) {
+        *r = 255;
+        *g = 50;
+        *b = 50;
+    }
+}
+
 bool rgb_matrix_indicators_advanced_user(uint8_t led_min, uint8_t led_max) {
+    (void)led_min;
+    (void)led_max;
+
+    if (is_signal_mode(rgb_matrix_get_mode())) {
+        return true;
+    }
+
     if (host_keyboard_led_state().caps_lock) {
         RGB_MATRIX_INDICATOR_SET_COLOR(CAPS_LED_INDEX, 50, 255, 50);   // Caps an = grün
     }
@@ -497,23 +526,6 @@ static uint8_t cycle_allowed_mode(bool forward, bool signal_on, uint8_t cur) {
     return modes[idx];
 }
 
-
-
-/*
-bool process_record_user(uint16_t keycode, keyrecord_t *record) {
-    (void)keycode;
-    if (record->event.pressed) {
-        uint8_t row = record->event.key.row;
-        uint8_t col = record->event.key.col;
-        uint8_t led = g_led_config.matrix_co[row][col];
-        if (led != NO_LED) {
-            push_press_halo_event(led);
-        }
-    }
-    return true;
-}
-*/
-
 bool process_record_user(uint16_t keycode, keyrecord_t *record) {
     if (record->event.pressed) {
         if (keycode == RM_NEXT || keycode == RM_PREV || keycode == UG_NEXT || keycode == UG_PREV) {
@@ -693,6 +705,7 @@ void signalrgb_overlay_rgb(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *b) {
     } else if (mode == RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_RIPPLE) {
         apply_press_ripple_overlay_rgb(led, r, g, b);
     }
+    apply_lock_indicator_overlay_rgb(led, r, g, b);
 }
 
 void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
