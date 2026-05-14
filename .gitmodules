@@ -27,5 +27,5 @@
 	branch = release/v8.2
 [submodule "modules/signalrgb"]
 	path = modules/signalrgb
-	url = https://github.com/SRGBmods/QMK_Community_Module
+	url = https://github.com/axelcypher/qmk_module_signalrgb
 	branch = main
