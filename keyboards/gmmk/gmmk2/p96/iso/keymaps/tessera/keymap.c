@@ -1,6 +1,14 @@
-﻿#include QMK_KEYBOARD_H
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include QMK_KEYBOARD_H
 #include "via.h"
+#include "usb_device_state.h"
+#include "tessera_rgb.h"
 #include <math.h>
+
+#ifndef RGB_MATRIX_SLEEP
+#    error "RGB_MATRIX_SLEEP fehlt: ohne ihn bleibt das Licht bei ausgeschaltetem PC an"
+#endif
 
 /* ---------- Basic Keymap config ---------- */
 // pre-defined Layers
@@ -28,106 +36,105 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
 };
 
 
-/* ---------- SignalRGB watchdog ---------- */
-#define SRGB_TIMEOUT_MS 1500
-#define SRGB_SWITCH_DEBOUNCE_MS 600
-
-static uint32_t g_srgb_last_frame_ms = 0;
-static bool     g_srgb_seen_frame    = false;
-static uint8_t  g_mode_variant_pref  = 0; // 0=base, 1=halo, 2=ripple
-static uint8_t mode_from_variant(bool signal_on, uint8_t variant); // forward decl
-
-void signalrgb_on_stream_frame(void) {
-    g_srgb_last_frame_ms = timer_read32();
-    g_srgb_seen_frame    = true;
+/* ---------- Licht nur bei laufendem PC ----------
+   Die Tastatur hat auch bei ausgeschaltetem PC Strom (USB-Standby). QMK schaltet das RGB von sich
+   aus nur im USB-Suspend ab. Ist der PC aus und hat die Tastatur nie angemeldet (Strom kam bei
+   ausgeschaltetem PC) oder nach einem Bus-Reset nicht wieder, liefe der Effekt weiter. Deshalb
+   leuchtet sie nur, solange der PC sie konfiguriert hat; in jedem anderen USB-Zustand ist das
+   RGB im Ruhezustand (alle LEDs aus, kein Effekt, keine Anzeigen). */
+static void update_host_power_gate(void) {
+    bool host_on = usb_device_state_get_configure_state() == USB_DEVICE_STATE_CONFIGURED;
+    if (rgb_matrix_get_suspend_state() == host_on) {
+        rgb_matrix_set_suspend_state(!host_on);
+    }
 }
-
-static bool signal_alive(void) {
-    return g_srgb_seen_frame && (timer_elapsed32(g_srgb_last_frame_ms) < SRGB_TIMEOUT_MS);
-}
-
-static uint8_t fallback_signal_mode(void) { return RGB_MATRIX_CUSTOM_SIGNALRGB; }
-static uint8_t fallback_normal_mode(void) { return RGB_MATRIX_CUSTOM_WAVE; }
 
 void housekeeping_task_user(void) {
-    static bool     init                 = false;
-    static bool     live_filtered        = false;
-    static bool     live_candidate       = false;
-    static uint32_t live_candidate_since = 0;
+    update_host_power_gate();
+}
 
-    bool     live_now = signal_alive();
-    uint32_t now      = timer_read32();
+/* ---------- Custom RGB Matrix effects und Tessera ----------
+   Eigene Effekte (Wave, Wave + Press Halo, Wave + Press Ripple), solange Tessera nicht sendet.
+   Sendet Tessera Bilder (Raw HID, Protokoll in tessera_rgb.c), zeigt die Tastatur diese statt
+   der Welle; ohne Bild für TESSERA_RGB_TIMEOUT ms kommt der eigene Effekt zurück. Halo bzw.
+   Ripple der gewählten Variante und die Lock-Anzeigen liegen in beiden Fällen obenauf und laufen
+   mit der Bildrate der Tastatur, nicht mit der von Tessera (Tessera sendet nur Änderungen und
+   wiederholt ein stehendes Bild nur einmal je Sekunde).
+*/
 
-    if (!init) {
-        init                 = true;
-        live_filtered        = live_now;
-        live_candidate       = live_now;
-        live_candidate_since = now;
+void apply_press_halo_overlay_rgb(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *b);
+void apply_press_ripple_overlay_rgb(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *b);
+static uint8_t mode_variant_from_mode(uint8_t mode);
+
+// Mitgelesene Farben aus Tesseras Set-LEDs-Bericht (E2 start_lo start_hi n (r g b)×n, höchstens
+// 9 LEDs je Bericht). Den Bericht wertet tessera_rgb.c aus (Zeitlimit, Antworten); hier wird nur
+// eine Kopie gehalten, weil das Modul seine Farben nicht herausgibt (tessera_rgb_render malt sie
+// nur, ohne Halo/Ripple). Die Kopie wird nie geleert: Tessera schickt nach einer Pause nur
+// Änderungen gegenüber seinem letzten Bild, und genau das steht hier noch.
+#define TESSERA_SET_LEDS   0xE2
+#define TESSERA_PER_PACKET 9
+#define TESSERA_REPORT_LEN 32
+
+static uint8_t g_tessera_rgb[RGB_MATRIX_LED_COUNT][3];
+
+static void tessera_copy_frame(const uint8_t *data, uint8_t length) {
+    if (length < TESSERA_REPORT_LEN || data[0] != TESSERA_SET_LEDS) {
+        return;
     }
-
-    if (live_now != live_candidate) {
-        live_candidate       = live_now;
-        live_candidate_since = now;
-    } else if (live_filtered != live_candidate && timer_elapsed32(live_candidate_since) >= SRGB_SWITCH_DEBOUNCE_MS) {
-        live_filtered = live_candidate;
-    }
-
-    uint8_t cur    = rgb_matrix_get_mode();
-    uint8_t target = mode_from_variant(live_filtered, g_mode_variant_pref);
-    if (target != cur) {
-        rgb_matrix_mode_noeeprom(target);
+    uint16_t start = (uint16_t)(data[1] | (data[2] << 8));
+    uint8_t  n     = data[3] > TESSERA_PER_PACKET ? TESSERA_PER_PACKET : data[3];
+    for (uint8_t i = 0; i < n && start + i < RGB_MATRIX_LED_COUNT; i++) {
+        g_tessera_rgb[start + i][0] = data[4 + i * 3];
+        g_tessera_rgb[start + i][1] = data[5 + i * 3];
+        g_tessera_rgb[start + i][2] = data[6 + i * 3];
     }
 }
-/* ---------- Custom RGB Matrix effects ----------  
-   RGB Modes: 
-        SignalRGB (via SignalRGB module)
-        SignalRGB Press Halo 
-        Wave
-        Wave Press Halo 
-*/
+
+// Mit der Helligkeit der Tastatur skaliert, wie früher unter SignalRGB und wie die Welle, damit
+// Fn+Num+/Num− auch für Tesseras Bild gelten. QMK hält sie bei höchstens
+// RGB_MATRIX_MAXIMUM_BRIGHTNESS, das USB-Strombudget aus tessera_rgb.c gilt also weiter.
+static uint8_t tessera_limit(uint8_t value) {
+    return (uint8_t)(((uint16_t)value * (uint16_t)rgb_matrix_get_val() + 127u) / 255u);
+}
+
+static void render_tessera_frame(uint8_t led_min, uint8_t led_max) {
+    uint8_t variant = mode_variant_from_mode(rgb_matrix_get_mode());
+    for (uint8_t i = led_min; i < led_max && i < RGB_MATRIX_LED_COUNT; i++) {
+        uint8_t r = tessera_limit(g_tessera_rgb[i][0]);
+        uint8_t g = tessera_limit(g_tessera_rgb[i][1]);
+        uint8_t b = tessera_limit(g_tessera_rgb[i][2]);
+        if (variant == 1) {
+            apply_press_halo_overlay_rgb(i, &r, &g, &b);
+        } else if (variant == 2) {
+            apply_press_ripple_overlay_rgb(i, &r, &g, &b);
+        }
+        rgb_matrix_set_color(i, r, g, b);
+    }
+}
 
 #define CAPS_LED_INDEX     54
 #define NUM_LOCK_LED_INDEX 32
 
-static bool is_signal_mode(uint8_t mode) {
-    return mode == RGB_MATRIX_CUSTOM_SIGNALRGB
-        || mode == RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_HALO
-        || mode == RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_RIPPLE;
-}
-
-static void apply_lock_indicator_overlay_rgb(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *b) {
-    led_t state = host_keyboard_led_state();
-
-    if (state.caps_lock && led == CAPS_LED_INDEX) {
-        *r = 50;
-        *g = 255;
-        *b = 50;
-    }
-
-    if (!state.num_lock && led == NUM_LOCK_LED_INDEX) {
-        *r = 255;
-        *g = 50;
-        *b = 50;
-    }
-}
-
 bool rgb_matrix_indicators_advanced_user(uint8_t led_min, uint8_t led_max) {
-    (void)led_min;
-    (void)led_max;
-
-    if (is_signal_mode(rgb_matrix_get_mode())) {
-        return true;
+    if (tessera_rgb_active()) {
+        render_tessera_frame(led_min, led_max);
     }
 
-    if (host_keyboard_led_state().caps_lock) {
+    led_t state = host_keyboard_led_state();
+    if (state.caps_lock) {
         RGB_MATRIX_INDICATOR_SET_COLOR(CAPS_LED_INDEX, 50, 255, 50);   // Caps an = grün
     }
-
-    if (!host_keyboard_led_state().num_lock) {
+    if (!state.num_lock) {
         RGB_MATRIX_INDICATOR_SET_COLOR(NUM_LOCK_LED_INDEX, 255, 50, 50); // Num aus = rot
     }
 
-    return true;
+    return false;
+}
+
+// VIA: Tesseras Befehle (0xE0..0xE3) vor VIA abfangen; alles andere bearbeitet VIA wie bisher.
+bool via_command_kb(uint8_t *data, uint8_t length) {
+    tessera_copy_frame(data, length);
+    return tessera_rgb_receive(data, length);
 }
 
 enum {
@@ -177,7 +184,7 @@ enum {
     WAVE_DIR_DIAG_DR
 };
 
-/* Shared press-halo settings (used by SIGNALRGB_PRESS_HALO and WAVE_PRESS_HALO) */
+/* Press-halo settings (WAVE_PRESS_HALO and Tessera frames) */
 uint8_t g_press_halo_r      = 255;
 uint8_t g_press_halo_g      = 255;
 uint8_t g_press_halo_b      = 255;
@@ -196,7 +203,7 @@ uint8_t g_wave_c3_h = 202, g_wave_c3_s = 175;
 uint8_t g_wave_speed     = 96; /* 1..255 */
 uint8_t g_wave_direction = WAVE_DIR_H_RIGHT; /* 0..7 */
 
-/* Shared press-ripple settings (used by SIGNALRGB_PRESS_RIPPLE and WAVE_PRESS_RIPPLE) */
+/* Press-ripple settings (WAVE_PRESS_RIPPLE and Tessera frames) */
 uint8_t g_ripple_r     = 140;
 uint8_t g_ripple_g     = 220;
 uint8_t g_ripple_b     = 255;
@@ -247,8 +254,12 @@ typedef struct __attribute__((packed)) {
     uint8_t ripple_speed;
 } rgbfx_persist_t;
 
-#define RGBFX_PERSIST_VERSION 5
+_Static_assert(sizeof(rgbfx_persist_t) <= EECONFIG_USER_DATA_SIZE, "rgbfx_persist_t passt nicht in EECONFIG_USER_DATA_SIZE");
+
+// 6: ohne SignalRGB-Modi; mode_variant ist 0=Wave, 1=Wave+Halo, 2=Wave+Ripple.
+#define RGBFX_PERSIST_VERSION 6
 static rgbfx_persist_t g_rgbfx_persist;
+static uint8_t         g_mode_variant_pref = 0; // 0=Wave, 1=Wave+Halo, 2=Wave+Ripple
 
 #define PRESS_HALO_EVENT_SLOTS 12
 uint8_t  g_press_halo_event_led[PRESS_HALO_EVENT_SLOTS] = { NO_LED };
@@ -352,23 +363,23 @@ static uint8_t ripple_speed_internal_to_ui(uint8_t internal) {
 }
 
 static uint8_t mode_variant_from_mode(uint8_t mode) {
-    if (mode == RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_HALO || mode == RGB_MATRIX_CUSTOM_WAVE_PRESS_HALO) {
+    if (mode == RGB_MATRIX_CUSTOM_WAVE_PRESS_HALO) {
         return 1;
     }
-    if (mode == RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_RIPPLE || mode == RGB_MATRIX_CUSTOM_WAVE_PRESS_RIPPLE) {
+    if (mode == RGB_MATRIX_CUSTOM_WAVE_PRESS_RIPPLE) {
         return 2;
     }
     return 0;
 }
 
-static uint8_t mode_from_variant(bool signal_on, uint8_t variant) {
+static uint8_t mode_from_variant(uint8_t variant) {
     switch (variant) {
         case 1:
-            return signal_on ? RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_HALO : RGB_MATRIX_CUSTOM_WAVE_PRESS_HALO;
+            return RGB_MATRIX_CUSTOM_WAVE_PRESS_HALO;
         case 2:
-            return signal_on ? RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_RIPPLE : RGB_MATRIX_CUSTOM_WAVE_PRESS_RIPPLE;
+            return RGB_MATRIX_CUSTOM_WAVE_PRESS_RIPPLE;
         default:
-            return signal_on ? RGB_MATRIX_CUSTOM_SIGNALRGB : RGB_MATRIX_CUSTOM_WAVE;
+            return RGB_MATRIX_CUSTOM_WAVE;
     }
 }
 
@@ -462,6 +473,10 @@ void eeconfig_init_user(void) {
 }
 
 void keyboard_post_init_user(void) {
+    for (uint8_t s = 0; s < PRESS_HALO_EVENT_SLOTS; s++) {
+        g_press_halo_event_led[s] = NO_LED; // { NO_LED } setzt nur den ersten Slot
+    }
+
     if (!eeconfig_is_user_datablock_valid()) {
         eeconfig_init_user();
     } else {
@@ -474,7 +489,8 @@ void keyboard_post_init_user(void) {
     }
     g_mode_variant_pref = sanitize_mode_variant(g_rgbfx_persist.mode_variant);
     g_rgbfx_persist.mode_variant = g_mode_variant_pref;
-    rgb_matrix_mode_noeeprom(mode_from_variant(signal_alive(), g_mode_variant_pref));
+    rgb_matrix_mode_noeeprom(mode_from_variant(g_mode_variant_pref));
+    update_host_power_gate();
 }
 
 
@@ -484,26 +500,13 @@ static void push_press_halo_event(uint8_t led) {
     g_press_halo_event_head = (g_press_halo_event_head + 1) % PRESS_HALO_EVENT_SLOTS;
 }
 
-static uint8_t cycle_allowed_mode(bool forward, bool signal_on, uint8_t cur) {
-    static const uint8_t signal_modes[] = {
-        RGB_MATRIX_CUSTOM_SIGNALRGB,
-        RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_HALO,
-        RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_RIPPLE,
-    };
-
-    static const uint8_t normal_modes[] = {
+static uint8_t cycle_allowed_mode(bool forward, uint8_t cur) {
+    static const uint8_t modes[] = {
         RGB_MATRIX_CUSTOM_WAVE,
         RGB_MATRIX_CUSTOM_WAVE_PRESS_HALO,
         RGB_MATRIX_CUSTOM_WAVE_PRESS_RIPPLE,
     };
-
-    const uint8_t *modes = signal_on ? signal_modes : normal_modes;
-    uint8_t count = signal_on ? (uint8_t)(sizeof(signal_modes) / sizeof(signal_modes[0]))
-                              : (uint8_t)(sizeof(normal_modes) / sizeof(normal_modes[0]));
-
-    if (count == 0) {
-        return signal_on ? fallback_signal_mode() : fallback_normal_mode();
-    }
+    const uint8_t count = (uint8_t)(sizeof(modes) / sizeof(modes[0]));
 
     uint8_t idx = 0xFF;
     for (uint8_t i = 0; i < count; i++) {
@@ -530,9 +533,8 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
     if (record->event.pressed) {
         if (keycode == RM_NEXT || keycode == RM_PREV || keycode == UG_NEXT || keycode == UG_PREV) {
             bool forward   = (keycode == RM_NEXT || keycode == UG_NEXT);
-            bool live      = signal_alive();
             uint8_t cur    = rgb_matrix_get_mode();
-            uint8_t target = cycle_allowed_mode(forward, live, cur);
+            uint8_t target = cycle_allowed_mode(forward, cur);
             g_rgbfx_persist.mode_variant = mode_variant_from_mode(target);
             g_mode_variant_pref = g_rgbfx_persist.mode_variant;
             rgb_matrix_mode_noeeprom(target);
@@ -604,7 +606,7 @@ void get_wave_base_rgb_for_led(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *b) 
     *b = scale_by_u8(*b, base_val);
 }
 
-/* Shared halo overlay: call from WAVE_PRESS_HALO and SignalRGB hook */
+/* Halo overlay: WAVE_PRESS_HALO and Tessera frames */
 void apply_press_halo_overlay_rgb(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *b) {
     uint16_t fade_ms = (uint16_t)clamp_u8(g_press_halo_fade, 1, 40) * 35;
     uint16_t r_px    = (uint16_t)clamp_u8(g_press_halo_radius, 0, 8) * 12;
@@ -647,7 +649,7 @@ void apply_press_halo_overlay_rgb(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *
     *b = sat_add_u8(*b, add_b);
 }
 
-/* Shared ripple overlay: call from WAVE_PRESS_RIPPLE and SignalRGB hook */
+/* Ripple overlay: WAVE_PRESS_RIPPLE and Tessera frames */
 void apply_press_ripple_overlay_rgb(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *b) {
     uint16_t fade_ms  = (uint16_t)clamp_u8(g_ripple_fade, 1, 60) * 35;
     uint16_t width_px = (uint16_t)clamp_u8(g_ripple_width, 20, 40);
@@ -691,21 +693,6 @@ void apply_press_ripple_overlay_rgb(uint8_t led, uint8_t *r, uint8_t *g, uint8_t
     *r = sat_add_u8(*r, add_r);
     *g = sat_add_u8(*g, add_g);
     *b = sat_add_u8(*b, add_b);
-}
-
-/* Hook called by patched modules/signalrgb/signalrgb.c */
-void signalrgb_overlay_rgb(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *b) {
-    uint8_t mode = rgb_matrix_get_mode();
-    uint8_t base_val = rgb_matrix_get_val();
-    *r = scale_by_u8(*r, base_val);
-    *g = scale_by_u8(*g, base_val);
-    *b = scale_by_u8(*b, base_val);
-    if (mode == RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_HALO) {
-        apply_press_halo_overlay_rgb(led, r, g, b);
-    } else if (mode == RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_RIPPLE) {
-        apply_press_ripple_overlay_rgb(led, r, g, b);
-    }
-    apply_lock_indicator_overlay_rgb(led, r, g, b);
 }
 
 void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
@@ -756,17 +743,12 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
                 set_ripple_color_hs(value_data[0], value_data[1]);
                 break;
             case VIA_FX_MODE: {
-                uint8_t v = clamp_u8(*value_data, 0, 5);
-                switch (v) {
-                    case 0: rgb_matrix_mode_noeeprom(RGB_MATRIX_CUSTOM_SIGNALRGB); break;
-                    case 1: rgb_matrix_mode_noeeprom(RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_HALO); break;
-                    case 2: rgb_matrix_mode_noeeprom(RGB_MATRIX_CUSTOM_WAVE); break;
-                    case 3: rgb_matrix_mode_noeeprom(RGB_MATRIX_CUSTOM_WAVE_PRESS_HALO); break;
-                    case 4: rgb_matrix_mode_noeeprom(RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_RIPPLE); break;
-                    case 5: rgb_matrix_mode_noeeprom(RGB_MATRIX_CUSTOM_WAVE_PRESS_RIPPLE); break;
-                }
-                g_mode_variant_pref = mode_variant_from_mode(rgb_matrix_get_mode());
+                // Werte der bisherigen VIA-Definition: 2/3/5 = Wave, Wave+Halo, Wave+Ripple.
+                // Die früheren SignalRGB-Einträge 0/1/4 wählen die passende Wave-Variante.
+                static const uint8_t variant_of_value[6] = {0, 1, 0, 1, 2, 2};
+                g_mode_variant_pref = variant_of_value[clamp_u8(*value_data, 0, 5)];
                 g_rgbfx_persist.mode_variant = g_mode_variant_pref;
+                rgb_matrix_mode_noeeprom(mode_from_variant(g_mode_variant_pref));
                 break;
             }
 
@@ -823,14 +805,8 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
                 value_data[1] = g_ripple_s;
                 break;
             case VIA_FX_MODE: {
-                uint8_t m = rgb_matrix_get_mode();
-                if (m == RGB_MATRIX_CUSTOM_SIGNALRGB) *value_data = 0;
-                else if (m == RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_HALO) *value_data = 1;
-                else if (m == RGB_MATRIX_CUSTOM_WAVE) *value_data = 2;
-                else if (m == RGB_MATRIX_CUSTOM_WAVE_PRESS_HALO) *value_data = 3;
-                else if (m == RGB_MATRIX_CUSTOM_SIGNALRGB_PRESS_RIPPLE) *value_data = 4;
-                else if (m == RGB_MATRIX_CUSTOM_WAVE_PRESS_RIPPLE) *value_data = 5;
-                else *value_data = 0;
+                static const uint8_t value_of_variant[3] = {2, 3, 5};
+                *value_data = value_of_variant[mode_variant_from_mode(rgb_matrix_get_mode())];
                 break;
             }
             default: *command_id = id_unhandled; return;
@@ -838,11 +814,11 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
         return;
     }
 
-if (*command_id == id_custom_save) {
-    persist_capture_runtime();
-    eeconfig_update_user_datablock(&g_rgbfx_persist, 0, sizeof(g_rgbfx_persist));
-    return;
-}
+    if (*command_id == id_custom_save) {
+        persist_capture_runtime();
+        eeconfig_update_user_datablock(&g_rgbfx_persist, 0, sizeof(g_rgbfx_persist));
+        return;
+    }
 
     *command_id = id_unhandled;
 }
