@@ -1,6 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 #pragma once
 
 #define DYNAMIC_KEYMAP_LAYER_COUNT 3
+
+// Platz für rgbfx_persist_t (34 Byte, siehe keymap.c) mit Reserve. Früher 32: Die letzten zwei
+// Werte (Ripple-Breite und -Tempo) wurden dabei nie gespeichert.
+#define EECONFIG_USER_DATA_SIZE 48
+
+// Ohne Bild von Tessera zeigt die Tastatur nach dieser Zeit wieder ihren eigenen Effekt.
+#define TESSERA_RGB_TIMEOUT 2500
 
 // Built-in RGB Matrix effects deaktivieren, da sie unnötig Flash verbrauchen und wir eigene Effekte implementieren.
 #undef ENABLE_RGB_MATRIX_ALPHAS_MODS

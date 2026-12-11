@@ -7,7 +7,14 @@
         "**/.build": true,
         "**/*.hex": true,
         "**/*.bin": true,
-        "**/*.uf2": true
+        "**/*.uf2": true,
+
+          // alles unter keyboards ausblenden
+        "keyboards/[!g]*": true,
+        "keyboards/g[!m]*": true,
+        "keyboards/gm[!m]*": true,
+        "keyboards/gmm[!k]*": true,
+        "keyboards/gmmk?*": true
     },
     "files.associations": {
         // QMK Filetypes
