@@ -36,6 +36,12 @@ RGB-Steuerung über USB. Löst die Keymap `via_signal` (SignalRGB-Modul) ab.
 
 ## VIA
 
+`gmmk2_p96_iso_tessera_via_definition.json` ist die VIA-Definition dieser Keymap: Belegung plus Menü „Beleuchtung“ (Effekt,
+Helligkeit, Farben und Tempo von Wave, Halo und Ripple). In VIA unter Settings „Show Design tab“
+einschalten, im Tab Design „Load Draft Definition“ und diese Datei laden. Änderungen speichert die
+Tastatur selbst (Befehl „custom save“). Die Tastenpositionen stammen aus `keyboard.json` der
+Tastatur (Matrix `Zeile,Spalte` je Taste).
+
 Das Menü für die eigenen Effekte (Kanal 0) bleibt kompatibel zur bisherigen VIA-Definition.
 `VIA_FX_MODE` liefert 2 (Wave), 3 (Wave + Halo) oder 5 (Wave + Ripple); die früheren
 SignalRGB-Einträge 0, 1 und 4 wählen die passende Wave-Variante.
